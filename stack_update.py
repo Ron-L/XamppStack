@@ -548,6 +548,26 @@ def stage_apache(zip_path, version):
     return root
 
 
+def included_confs(root, conf):
+    # httpd.conf and, recursively, every file its Include / IncludeOptional lines
+    # name (relative to the server root; wildcards allowed) -- the files Apache
+    # reads, not everything under conf/ (XAMPP keeps stock reference copies in
+    # conf/original/, whose LoadModule lines Apache never sees).
+    import glob
+    seen, todo = [], [conf]
+    while todo:
+        p = os.path.normpath(todo.pop(0))
+        if p in seen or not os.path.isfile(p):
+            continue
+        seen.append(p)
+        for m in re.finditer(r'(?im)^\s*Include(?:Optional)?\s+"?([^"\s]+)"?', io.open(p, encoding="utf-8", errors="replace").read()):
+            target = m.group(1)
+            if not os.path.isabs(target) and ":" not in target:
+                target = os.path.join(root, target)
+            todo.extend(sorted(glob.glob(target)))
+    return seen
+
+
 def apache_test(staged, version):
     # A throwaway root in the post-swap state: XAMPP's program folders with the
     # new build over them, conf copied (minus the private key folder and the
@@ -572,17 +592,18 @@ def apache_test(staged, version):
                 continue
             p = os.path.join(base, f)
             text = io.open(p, encoding="utf-8", errors="replace").read()
+            original = text
             new = re.sub(r'(?m)^(\s*(?:Define\s+SRVROOT|ServerRoot)\s+)"%s"' % re.escape(live),
                          lambda m: m.group(1) + '"%s"' % root_fwd, text)
             # conf/ paths the copy lacks (the certificate, the key, the password file) -> the live files
             new = re.sub(r'"conf/([^"]+)"',
                          lambda m: m.group(0) if os.path.exists(os.path.join(root, "conf", m.group(1)))
                          else '"%s/conf/%s"' % (live, m.group(1)), new)
-            if new != text:
+            if new != original:
                 io.open(p, "w", encoding="utf-8").write(new)
-            conf_all += new + "\n"
     httpd = os.path.join(root, "bin", "httpd.exe")
     conf = os.path.join(root, "conf", "httpd.conf")
+    conf_all = "\n".join(io.open(p, encoding="utf-8", errors="replace").read() for p in included_confs(root, conf))
 
     def httpd_run(*args):
         r = subprocess.run([httpd, *args, "-d", root, "-f", conf], capture_output=True, text=True, errors="replace")
@@ -625,6 +646,8 @@ def apache_test(staged, version):
         load(m if os.path.isabs(m) else os.path.join(root, m), "LoadModule " + os.path.basename(m))
     for ext in enabled_extensions():
         load(os.path.join(PHP_DIR, "ext", ext), "PHP extension " + ext)
+    if not failures:
+        shutil.rmtree(root, ignore_errors=True)      # the throwaway root served its purpose
     return failures
 
 
