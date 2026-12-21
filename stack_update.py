@@ -95,6 +95,12 @@ WIN_ARCHIVES = "https://windows.php.net/downloads/releases/archives/"
 APACHE_LOUNGE = "https://www.apachelounge.com/download/"   # page, zips and .zip.txt checksums
 SMOKE_URL = "https://localhost/"
 MARKER = os.path.join(PHP_DIR, "stack_update.json")   # which BUILD is installed (written at swap)
+# Where this script was made and is looked after -- so a window that pops up
+# months from now can be traced back (Ron, 2026-12-21). The Claude Code
+# conversation lives in the Random project's transcripts.
+ORIGIN = ('Claude Code conversation "Server status page for plug states" (VS Code workspace '
+          'Random-Pygamma, project Random; transcript C:\\Users\\Ron\\.claude\\projects\\'
+          'c--Users-Ron-Projects-Random\\26add2c1-6fb0-4351-9272-9274ac6a5ea7.jsonl)')
 SNAPSHOT = os.path.join(PHP_DIR, "snapshot.txt")      # php.net build stamp (fallback for hand installs)
 
 INSECURE = ssl.create_default_context()
@@ -656,7 +662,7 @@ def apache_test(staged, version):
     load(os.path.join(bin_dir, "libhttpd.dll"), "libhttpd.dll (the new core)")
     # What the modules pull in from httpd's folder, in LoadModule order -- the
     # DLLs that are already in the process when the LoadFile lines run.
-    preloaded = set()
+    preloaded = {"libhttpd.dll"}
     for m in re.findall(r'(?m)^\s*LoadModule\s+\S+\s+"?([^"\s]+)"?', conf_all):
         mp = m if os.path.isabs(m) or ":" in m else os.path.join(root, m)
         for dep in dll_imports(mp) if os.path.isfile(mp) else []:
@@ -749,6 +755,7 @@ def main():
     # weekly task) long after anyone remembers setting it up (Ron, 2026-12-21).
     say("XamppStack stack_update.py  --  %s  --  %s"
         % (os.path.abspath(__file__), datetime.now().strftime("%Y-%m-%d %H:%M")))
+    say("made in: %s" % ORIGIN)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true", help="download, verify, check, swap (else: check only)")
     ap.add_argument("--dry-run", action="store_true", help="with --apply: everything except the swap")
