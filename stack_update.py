@@ -723,6 +723,10 @@ def apply_apache(dry_run, reinstall):
 
 
 def main():
+    # Say who is talking first: the window may have popped up on its own (the
+    # weekly task) long after anyone remembers setting it up (Ron, 2026-12-21).
+    say("XamppStack stack_update.py  --  %s  --  %s"
+        % (os.path.abspath(__file__), datetime.now().strftime("%Y-%m-%d %H:%M")))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true", help="download, verify, check, swap (else: check only)")
     ap.add_argument("--dry-run", action="store_true", help="with --apply: everything except the swap")
