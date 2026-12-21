@@ -626,8 +626,22 @@ def apache_test(staged, version):
         raise SystemExit("php_module missing from the new httpd's module list:\n" + mods[-2000:])
     say("config    Syntax OK; %d modules listed, php_module among them" % n)
 
-    say("loader check: everything Apache will load, in one process, the new bin first")
-    os.add_dll_directory(os.path.join(root, "bin"))
+    # The real httpd above has loaded every module and PHP's plug-in, in its
+    # own order -- that is the module test. What it cannot show is PHP's
+    # extensions, which load at PHP startup (not under -t). Emulate THAT
+    # moment. Windows keeps one DLL per name per process, so what matters is
+    # who loaded a name first: the modules' own dependencies come from
+    # httpd's folder (mod_ssl brings Apache's libssl/libcrypto at line ~177),
+    # the LoadFile lines come later (httpd-xampp.conf, included near the end).
+    # 2026-12-21: loading the LoadFile lines first let PHP's older libssl in,
+    # and 2.4.72's mod_ssl then "could not find" a routine Apache's copy has
+    # -- a false refusal. Order fixed; the modules themselves are no longer
+    # re-loaded here (the real binary already did, with the real order).
+    say("loader check: PHP's extensions, in the process Apache will have at PHP startup")
+    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX = 0x0001, 0x8000
+    ctypes.windll.kernel32.SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX)  # no dialogs: an unattended run must not hang
+    bin_dir = os.path.join(root, "bin")
+    os.add_dll_directory(bin_dir)
     os.add_dll_directory(PHP_DIR)
     failures = []
 
@@ -639,11 +653,19 @@ def apache_test(staged, version):
             failures.append((label, str(e)))
             say("  FAILED   %s -- %s" % (label, e))
 
-    load(os.path.join(root, "bin", "libhttpd.dll"), "libhttpd.dll (the new core)")
+    load(os.path.join(bin_dir, "libhttpd.dll"), "libhttpd.dll (the new core)")
+    # What the modules pull in from httpd's folder, in LoadModule order -- the
+    # DLLs that are already in the process when the LoadFile lines run.
+    preloaded = set()
+    for m in re.findall(r'(?m)^\s*LoadModule\s+\S+\s+"?([^"\s]+)"?', conf_all):
+        mp = m if os.path.isabs(m) or ":" in m else os.path.join(root, m)
+        for dep in dll_imports(mp) if os.path.isfile(mp) else []:
+            dp = os.path.join(bin_dir, dep)
+            if dep.lower() not in preloaded and os.path.isfile(dp):
+                preloaded.add(dep.lower())
+                load(dp, "%s (Apache's own, via %s)" % (dep, os.path.basename(m)))
     for f in re.findall(r'(?m)^\s*LoadFile\s+"?([^"\s]+)"?', conf_all):
         load(f, "LoadFile " + os.path.basename(f))
-    for m in re.findall(r'(?m)^\s*LoadModule\s+\S+\s+"?([^"\s]+)"?', conf_all):
-        load(m if os.path.isabs(m) else os.path.join(root, m), "LoadModule " + os.path.basename(m))
     for ext in enabled_extensions():
         load(os.path.join(PHP_DIR, "ext", ext), "PHP extension " + ext)
     if not failures:
