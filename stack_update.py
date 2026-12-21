@@ -747,9 +747,11 @@ def main():
     else:
         behind = check()
         if behind:
-            me = os.path.basename(__file__)
-            sys.exit("\n".join("%s is behind -- run:  py %s --apply%s   (elevated)"
-                               % (x, me, " --apache" if x == "Apache" else "") for x in behind))
+            # The full command, pasteable from any folder (2026-12-21: "py stack_update.py"
+            # sent Ron to the wrong folder); the scheduled task's own python.exe runs it.
+            cmd = '"%s" "%s" --apply' % (sys.executable, os.path.abspath(__file__))
+            sys.exit("\n".join("%s is behind -- run from an ELEVATED window:\n  %s%s"
+                               % (x, cmd, " --apache" if x == "Apache" else "") for x in behind))
 
 
 if __name__ == "__main__":
