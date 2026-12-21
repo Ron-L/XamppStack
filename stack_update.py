@@ -95,6 +95,12 @@ WIN_ARCHIVES = "https://windows.php.net/downloads/releases/archives/"
 APACHE_LOUNGE = "https://www.apachelounge.com/download/"   # page, zips and .zip.txt checksums
 SMOKE_URL = "https://localhost/"
 MARKER = os.path.join(PHP_DIR, "stack_update.json")   # which BUILD is installed (written at swap)
+# Where this script was made and is looked after -- so a window that pops up
+# months from now can be traced back (Ron, 2026-12-21). The Claude Code
+# conversation lives in the Random project's transcripts.
+ORIGIN = ('Claude Code conversation "Server status page for plug states" (VS Code workspace '
+          'Random-Pygamma, project Random; transcript C:\\Users\\Ron\\.claude\\projects\\'
+          'c--Users-Ron-Projects-Random\\26add2c1-6fb0-4351-9272-9274ac6a5ea7.jsonl)')
 SNAPSHOT = os.path.join(PHP_DIR, "snapshot.txt")      # php.net build stamp (fallback for hand installs)
 
 INSECURE = ssl.create_default_context()
@@ -626,8 +632,22 @@ def apache_test(staged, version):
         raise SystemExit("php_module missing from the new httpd's module list:\n" + mods[-2000:])
     say("config    Syntax OK; %d modules listed, php_module among them" % n)
 
-    say("loader check: everything Apache will load, in one process, the new bin first")
-    os.add_dll_directory(os.path.join(root, "bin"))
+    # The real httpd above has loaded every module and PHP's plug-in, in its
+    # own order -- that is the module test. What it cannot show is PHP's
+    # extensions, which load at PHP startup (not under -t). Emulate THAT
+    # moment. Windows keeps one DLL per name per process, so what matters is
+    # who loaded a name first: the modules' own dependencies come from
+    # httpd's folder (mod_ssl brings Apache's libssl/libcrypto at line ~177),
+    # the LoadFile lines come later (httpd-xampp.conf, included near the end).
+    # 2026-12-21: loading the LoadFile lines first let PHP's older libssl in,
+    # and 2.4.72's mod_ssl then "could not find" a routine Apache's copy has
+    # -- a false refusal. Order fixed; the modules themselves are no longer
+    # re-loaded here (the real binary already did, with the real order).
+    say("loader check: PHP's extensions, in the process Apache will have at PHP startup")
+    SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX = 0x0001, 0x8000
+    ctypes.windll.kernel32.SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX)  # no dialogs: an unattended run must not hang
+    bin_dir = os.path.join(root, "bin")
+    os.add_dll_directory(bin_dir)
     os.add_dll_directory(PHP_DIR)
     failures = []
 
@@ -639,11 +659,19 @@ def apache_test(staged, version):
             failures.append((label, str(e)))
             say("  FAILED   %s -- %s" % (label, e))
 
-    load(os.path.join(root, "bin", "libhttpd.dll"), "libhttpd.dll (the new core)")
+    load(os.path.join(bin_dir, "libhttpd.dll"), "libhttpd.dll (the new core)")
+    # What the modules pull in from httpd's folder, in LoadModule order -- the
+    # DLLs that are already in the process when the LoadFile lines run.
+    preloaded = {"libhttpd.dll"}
+    for m in re.findall(r'(?m)^\s*LoadModule\s+\S+\s+"?([^"\s]+)"?', conf_all):
+        mp = m if os.path.isabs(m) or ":" in m else os.path.join(root, m)
+        for dep in dll_imports(mp) if os.path.isfile(mp) else []:
+            dp = os.path.join(bin_dir, dep)
+            if dep.lower() not in preloaded and os.path.isfile(dp):
+                preloaded.add(dep.lower())
+                load(dp, "%s (Apache's own, via %s)" % (dep, os.path.basename(m)))
     for f in re.findall(r'(?m)^\s*LoadFile\s+"?([^"\s]+)"?', conf_all):
         load(f, "LoadFile " + os.path.basename(f))
-    for m in re.findall(r'(?m)^\s*LoadModule\s+\S+\s+"?([^"\s]+)"?', conf_all):
-        load(m if os.path.isabs(m) else os.path.join(root, m), "LoadModule " + os.path.basename(m))
     for ext in enabled_extensions():
         load(os.path.join(PHP_DIR, "ext", ext), "PHP extension " + ext)
     if not failures:
@@ -723,6 +751,11 @@ def apply_apache(dry_run, reinstall):
 
 
 def main():
+    # Say who is talking first: the window may have popped up on its own (the
+    # weekly task) long after anyone remembers setting it up (Ron, 2026-12-21).
+    say("XamppStack stack_update.py  --  %s  --  %s"
+        % (os.path.abspath(__file__), datetime.now().strftime("%Y-%m-%d %H:%M")))
+    say("made in: %s" % ORIGIN)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true", help="download, verify, check, swap (else: check only)")
     ap.add_argument("--dry-run", action="store_true", help="with --apply: everything except the swap")
@@ -747,9 +780,11 @@ def main():
     else:
         behind = check()
         if behind:
-            me = os.path.basename(__file__)
-            sys.exit("\n".join("%s is behind -- run:  py %s --apply%s   (elevated)"
-                               % (x, me, " --apache" if x == "Apache" else "") for x in behind))
+            # The full command, pasteable from any folder (2026-12-21: "py stack_update.py"
+            # sent Ron to the wrong folder); the scheduled task's own python.exe runs it.
+            cmd = '"%s" "%s" --apply' % (sys.executable, os.path.abspath(__file__))
+            sys.exit("\n".join("%s is behind -- run from an ELEVATED window:\n  %s%s"
+                               % (x, cmd, " --apache" if x == "Apache" else "") for x in behind))
 
 
 if __name__ == "__main__":
