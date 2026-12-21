@@ -24,6 +24,8 @@ py stack_update.py --apply --reinstall  re-run the pipeline on the installed ver
 py stack_update.py --smoke              the post-swap smoke test alone, on the current install
 py stack_update.py --apply --apache     the same pipeline for Apache (Apache Lounge's current
                                         build); --dry-run and --reinstall work here too
+py stack_update.py --inidiff [stage]    live php.ini vs a staged build's php.ini-production
+                                        (default: the newest stage) -- what to tidy at a branch move
 ```
 
 A dry run exercises everything except the swap and the smoke test that follows it;

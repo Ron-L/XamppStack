@@ -17,6 +17,7 @@ logs and everything XAMPP added stay.
     py stack_update.py --apply --reinstall    re-run the pipeline on the installed version
     py stack_update.py --smoke                the post-swap smoke test alone, on the current install
     py stack_update.py --apply --apache [--dry-run]   the same pipeline for Apache (Apache Lounge build)
+    py stack_update.py --inidiff [stage]      live php.ini vs the staged build's php.ini-production
 
 Why the loader check: Apache resolves an extension's helper DLLs from its own
 bin folder, not from C:\\xampp\\php, and its copies are from 2023. PHP 8.2.35's
@@ -523,6 +524,53 @@ def apply(branch, dry_run, reinstall):
     raise SystemExit("rolled back to PHP %s; Apache %s" % (old, "running" if wait_state("RUNNING") else "NOT RUNNING"))
 
 
+# --- php.ini vs the new build's template -----------------------------------------
+
+def ini_settings(path):
+    # Active (uncommented) directives of a php.ini-style file: {name: value}.
+    d = {}
+    for line in io.open(path, encoding="utf-8", errors="replace"):
+        t = line.strip()
+        if not t or t[0] in ";[" or "=" not in t:
+            continue
+        k, v = t.split("=", 1)
+        d[k.strip()] = v.strip()
+    return d
+
+
+def inidiff(stage=None):
+    # XAMPP's php.ini is carried over at every swap, so settings PHP has dropped
+    # linger and new defaults go unseen. Three lists against the staged build's
+    # php.ini-production: live-only (dead, or XAMPP's own paths -- judge each),
+    # both-but-different, template-only. Reads only. (2026-11-30: 36 PHP-4/5-era
+    # lines found this way and removed.)
+    if stage is None:
+        stages = sorted((f for f in os.listdir(UPDATES) if f.startswith("php-") and f.endswith("-stage")),
+                        key=lambda f: vtuple(f[4:-6])) if os.path.isdir(UPDATES) else []
+        if not stages:
+            raise SystemExit("no staged PHP build in %s -- run --apply --dry-run first, or name a folder" % UPDATES)
+        stage = os.path.join(UPDATES, stages[-1])
+    template = os.path.join(stage, "php.ini-production")
+    if not os.path.isfile(template):
+        raise SystemExit("no php.ini-production in " + stage)
+    live = ini_settings(os.path.join(PHP_DIR, "php.ini"))
+    tmpl = ini_settings(template)
+    say("live     %s" % os.path.join(PHP_DIR, "php.ini"))
+    say("template %s" % template)
+    only_live = sorted(k for k in live if k not in tmpl)
+    say("\nACTIVE IN LIVE, NOT IN THE TEMPLATE (%d) -- dead settings, or XAMPP's own paths; judge each:" % len(only_live))
+    for k in only_live:
+        say("  %-40s = %s" % (k, live[k]))
+    diff = sorted(k for k in live if k in tmpl and live[k] != tmpl[k])
+    say("\nACTIVE IN BOTH, DIFFERENT VALUE (%d):" % len(diff))
+    for k in diff:
+        say("  %-40s live=%s   template=%s" % (k, live[k], tmpl[k]))
+    only_tmpl = sorted(k for k in tmpl if k not in live)
+    say("\nACTIVE IN THE TEMPLATE, NOT SET LIVE (%d):" % len(only_tmpl))
+    for k in only_tmpl:
+        say("  %-40s = %s" % (k, tmpl[k]))
+
+
 # --- Apache: download, stage, test, swap -----------------------------------------
 
 def download_apache(latest):
@@ -765,7 +813,12 @@ def main():
                     help="run the post-swap smoke test against the CURRENT install and stop")
     ap.add_argument("--apache", action="store_true",
                     help="with --apply: update Apache (Apache Lounge's current build) instead of PHP")
+    ap.add_argument("--inidiff", nargs="?", const=True, metavar="STAGE",
+                    help="compare the live php.ini with a staged build's php.ini-production (default: the newest stage) and stop")
     a = ap.parse_args()
+    if a.inidiff:
+        inidiff(None if a.inidiff is True else a.inidiff)
+        return
     if a.apache and a.branch:
         ap.error("--branch is a PHP option; it has no meaning with --apache")
     if a.smoke:
