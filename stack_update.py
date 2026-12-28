@@ -32,8 +32,8 @@ load the installed PHP build, XAMPP's configuration and every module it names.
 Before anything is touched, a throwaway copy of XAMPP's Apache gets the new
 build laid over it (exactly the post-swap state) and a copy of conf pointed at
 itself; the new httpd must parse that config (-t), list php_module (-M), and
-one process must load the core, every LoadFile DLL, every module, PHP's
-plug-in and every PHP extension. Apache Lounge builds also need Microsoft's
+a helper process must load every LoadFile DLL and every PHP extension on top
+of Apache's own DLLs, in Apache's order. Apache Lounge builds also need Microsoft's
 Visual C++ runtime at the version the download page names; that is checked
 first (the runtime installer may ask for a reboot).
 
@@ -42,12 +42,15 @@ made before the swap (robocopy /MIR back over the live folder(s), then start
 Apache2.4).
 """
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import ctypes
 import hashlib
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 import io
 import json
+from multiprocessing import get_context
 import os
 import re
 import shutil
@@ -622,64 +625,8 @@ def included_confs(root, conf):
     return seen
 
 
-def apache_test(staged, version):
-    # A throwaway root in the post-swap state: XAMPP's program folders with the
-    # new build over them, conf copied (minus the private key folder and the
-    # password files, which are reached by absolute path) and pointed at
-    # itself. Then: the new httpd parses the config, lists php_module, and one
-    # process loads everything Apache will load. Nothing under C:\xampp changes.
-    root = os.path.join(UPDATES, "apache-%s-test" % version)
-    if os.path.isdir(root):
-        shutil.rmtree(root)
-    for d in APACHE_PROGRAM:
-        copy_tree(os.path.join(APACHE_DIR, d), os.path.join(root, d))
-        copy_tree(os.path.join(staged, d), os.path.join(root, d))
-    os.makedirs(os.path.join(root, "logs"))
-    shutil.copytree(os.path.join(APACHE_DIR, "conf"), os.path.join(root, "conf"),
-                    ignore=lambda _d, names: [n for n in names if n == "ssl-letsencrypt" or n.endswith(".htpasswd")])
-    live = APACHE_DIR.replace("\\", "/")
-    root_fwd = root.replace("\\", "/")
-    conf_all = ""
-    for base, _dirs, files in os.walk(os.path.join(root, "conf")):
-        for f in files:
-            if not f.endswith(".conf"):
-                continue
-            p = os.path.join(base, f)
-            text = io.open(p, encoding="utf-8", errors="replace").read()
-            original = text
-            new = re.sub(r'(?m)^(\s*(?:Define\s+SRVROOT|ServerRoot)\s+)"%s"' % re.escape(live),
-                         lambda m: m.group(1) + '"%s"' % root_fwd, text)
-            # conf/ paths the copy lacks (the certificate, the key, the password file) -> the live files
-            new = re.sub(r'"conf/([^"]+)"',
-                         lambda m: m.group(0) if os.path.exists(os.path.join(root, "conf", m.group(1)))
-                         else '"%s/conf/%s"' % (live, m.group(1)), new)
-            if new != original:
-                io.open(p, "w", encoding="utf-8").write(new)
-    httpd = os.path.join(root, "bin", "httpd.exe")
-    conf = os.path.join(root, "conf", "httpd.conf")
-    conf_all = "\n".join(io.open(p, encoding="utf-8", errors="replace").read() for p in included_confs(root, conf))
-
-    def httpd_run(*args):
-        r = subprocess.run([httpd, *args, "-d", root, "-f", conf], capture_output=True, text=True, errors="replace")
-        return r.returncode, (r.stdout + r.stderr).strip()
-
-    rc, out = httpd_run("-v")
-    if rc != 0:
-        raise SystemExit("the new httpd.exe does not start (rc %d):\n%s\nIs the Visual C++ runtime current? %s"
-                         % (rc, out, VC_REDIST))
-    say("new httpd %s" % out.splitlines()[0].replace("Server version: ", ""))
-    ossl = os.path.join(root, "bin", "openssl.exe")
-    if os.path.isfile(ossl):
-        say("          %s" % run_out([ossl, "version"]).strip())
-    rc, out = httpd_run("-t")
-    if "Syntax OK" not in out:
-        raise SystemExit("the new httpd rejects XAMPP's configuration:\n" + out[-2000:])
-    rc, mods = httpd_run("-M")
-    n = len(re.findall(r"_module \(", mods))
-    if "php_module" not in mods:
-        raise SystemExit("php_module missing from the new httpd's module list:\n" + mods[-2000:])
-    say("config    Syntax OK; %d modules listed, php_module among them" % n)
-
+def load_as_apache(root):
+    # Runs in its own process (see apache_test); returns [(what, error), ...].
     # The real httpd above has loaded every module and PHP's plug-in, in its
     # own order -- that is the module test. What it cannot show is PHP's
     # extensions, which load at PHP startup (not under -t). Emulate THAT
@@ -694,6 +641,8 @@ def apache_test(staged, version):
     say("loader check: PHP's extensions, in the process Apache will have at PHP startup")
     SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX = 0x0001, 0x8000
     ctypes.windll.kernel32.SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX)  # no dialogs: an unattended run must not hang
+    conf_all = "\n".join(io.open(p, encoding="utf-8", errors="replace").read()
+                         for p in included_confs(root, os.path.join(root, "conf", "httpd.conf")))
     bin_dir = os.path.join(root, "bin")
     os.add_dll_directory(bin_dir)
     os.add_dll_directory(PHP_DIR)
@@ -722,8 +671,78 @@ def apache_test(staged, version):
         load(f, "LoadFile " + os.path.basename(f))
     for ext in enabled_extensions():
         load(os.path.join(PHP_DIR, "ext", ext), "PHP extension " + ext)
-    if not failures:
-        shutil.rmtree(root, ignore_errors=True)      # the throwaway root served its purpose
+    return failures
+
+
+def apache_test(staged, version):
+    # A throwaway root in the post-swap state: XAMPP's program folders with the
+    # new build over them, conf copied (minus the private key folder and the
+    # password files, which are reached by absolute path) and pointed at
+    # itself. Then: the new httpd parses the config, lists php_module, and one
+    # process loads everything Apache will load. Nothing under C:\xampp changes.
+    root = os.path.join(UPDATES, "apache-%s-test" % version)
+    if os.path.isdir(root):
+        shutil.rmtree(root)
+    for d in APACHE_PROGRAM:
+        copy_tree(os.path.join(APACHE_DIR, d), os.path.join(root, d))
+        copy_tree(os.path.join(staged, d), os.path.join(root, d))
+    os.makedirs(os.path.join(root, "logs"))
+    shutil.copytree(os.path.join(APACHE_DIR, "conf"), os.path.join(root, "conf"),
+                    ignore=lambda _d, names: [n for n in names if n == "ssl-letsencrypt" or n.endswith(".htpasswd")])
+    live = APACHE_DIR.replace("\\", "/")
+    root_fwd = root.replace("\\", "/")
+    for base, _dirs, files in os.walk(os.path.join(root, "conf")):
+        for f in files:
+            if not f.endswith(".conf"):
+                continue
+            p = os.path.join(base, f)
+            text = io.open(p, encoding="utf-8", errors="replace").read()
+            original = text
+            new = re.sub(r'(?m)^(\s*(?:Define\s+SRVROOT|ServerRoot)\s+)"%s"' % re.escape(live),
+                         lambda m: m.group(1) + '"%s"' % root_fwd, text)
+            # conf/ paths the copy lacks (the certificate, the key, the password file) -> the live files
+            new = re.sub(r'"conf/([^"]+)"',
+                         lambda m: m.group(0) if os.path.exists(os.path.join(root, "conf", m.group(1)))
+                         else '"%s/conf/%s"' % (live, m.group(1)), new)
+            if new != original:
+                io.open(p, "w", encoding="utf-8").write(new)
+    httpd = os.path.join(root, "bin", "httpd.exe")
+    conf = os.path.join(root, "conf", "httpd.conf")
+
+    def httpd_run(*args):
+        r = subprocess.run([httpd, *args, "-d", root, "-f", conf], capture_output=True, text=True, errors="replace")
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    rc, out = httpd_run("-v")
+    if rc != 0:
+        raise SystemExit("the new httpd.exe does not start (rc %d):\n%s\nIs the Visual C++ runtime current? %s"
+                         % (rc, out, VC_REDIST))
+    say("new httpd %s" % out.splitlines()[0].replace("Server version: ", ""))
+    ossl = os.path.join(root, "bin", "openssl.exe")
+    if os.path.isfile(ossl):
+        say("          %s" % run_out([ossl, "version"]).strip())
+    rc, out = httpd_run("-t")
+    if "Syntax OK" not in out:
+        raise SystemExit("the new httpd rejects XAMPP's configuration:\n" + out[-2000:])
+    rc, mods = httpd_run("-M")
+    n = len(re.findall(r"_module \(", mods))
+    if "php_module" not in mods:
+        raise SystemExit("php_module missing from the new httpd's module list:\n" + mods[-2000:])
+    say("config    Syntax OK; %d modules listed, php_module among them" % n)
+
+    # In a helper process: Windows won't delete a DLL that is still loaded, so
+    # checking in THIS process left the test folder's DLLs behind after every
+    # pass (found 2026-12-28). The helper's exit releases them.
+    try:
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+            failures = pool.submit(load_as_apache, root).result()
+    except BrokenProcessPool:
+        failures = [("loader check", "the helper process died while loading")]
+        say("  FAILED   the helper process died while loading (the last 'ok' line is how far it got)")
+    if not failures:                                 # after a failure the folder stays, to look at
+        shutil.rmtree(root, ignore_errors=True)
+        if os.path.isdir(root):
+            say("note      could not fully delete %s -- safe to delete by hand" % root)
     return failures
 
 

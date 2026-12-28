@@ -55,8 +55,8 @@ XAMPP's (files only XAMPP has, such as `bin/curl-ca-bundle.crt`, stay); `conf`,
 throwaway copy of XAMPP's Apache in the post-swap state under `C:\xampp\updates`,
 with `conf` copied and pointed at itself (the certificate, key and password files
 are reached by absolute path, not copied), and requires: the new `httpd -t` says
-Syntax OK, `httpd -M` lists `php_module`, and one process loads the new core, every
-`LoadFile` DLL, every module, PHP's plug-in and every PHP extension. Apache Lounge
+Syntax OK, `httpd -M` lists `php_module`, and a helper process loads every `LoadFile`
+DLL and every PHP extension on top of Apache's own DLLs, in Apache's order. Apache Lounge
 builds need Microsoft's Visual C++ runtime at the version its page names; the
 script checks the installed version first and names the installer if it is older
 (the installer may ask for a reboot). The zip is verified against the SHA-256 in
